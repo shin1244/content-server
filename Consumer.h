@@ -7,6 +7,13 @@
 #include "Ranking.h"
 #include <random>
 
+enum class TradePhase : uint8_t { Requested, Invited, Trading };
+
+struct TradeState {
+    TradePhase phase;
+    uint64_t   partnerSid;
+};
+
 class Consumer
 {
 public:
@@ -50,4 +57,5 @@ private:
     MPMCQueue<ShardMsg>* queue_ = nullptr;
     SessionManager* session_manager_ = nullptr;
     std::thread thread_;
+    std::unordered_map<uint64_t, TradeState> trades_;
 };

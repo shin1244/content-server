@@ -44,10 +44,20 @@ void Consumer::Handle(ShardMsg& msg)
 
     if (text.empty() || text[0] != '/')
     {
-        if (!session_manager_->IsNamed(sessionId)) {
-            SendError(sessionId, "name plz.");
+        // 이름 없으면 무시
+        if (!session_manager_->IsNamed(sessionId)) { SendError(sessionId, "name plz."); return; }
+        
+
+        // 거래 중
+        auto it = trades_.find(sessionId);
+        if (it != trades_.end() && (it->second.phase == TradePhase::Trading || it->second.phase == TradePhase::Requested))
+        {
+            Packet out = MakePacket(static_cast<unsigned short>(sessionId), "[trade] " + text);
+            session_manager_->SendTo(it->second.partnerSid, reinterpret_cast<const char*>(&out), out.header.size);
+            SendPacket(sessionId, out);
             return;
         }
+
         session_manager_->Broadcast(reinterpret_cast<char*>(&pkt), len);
 
         RewardChat(sessionId);   // 골드 지급 + 아이템 드랍
@@ -413,6 +423,8 @@ void Consumer::HandleTrade(uint64_t senderId, std::istringstream& iss)
     msg.type = MsgType::TradeRequest;
     msg.fromSid = senderId;
     session_manager_->Post(id, msg);
+    trades_[senderId].partnerSid = id;
+    trades_[senderId].phase = TradePhase::Requested;
 }
 
 void Consumer::HandleRanking(uint64_t senderId, std::istringstream& iss)
@@ -539,7 +551,7 @@ void Consumer::HandleInternal(ShardMsg& msg)
     switch (msg.type)
     {
     case MsgType::TradeRequest: 
-        std::cout << "hihi?\n";
+        SendError(msg.sessionId, "Request Trade " + session_manager_->GetName(msg.fromSid));
         break;
     case MsgType::TradeAccept:  break;
     case MsgType::TradeReject:  break;

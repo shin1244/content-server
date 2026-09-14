@@ -76,6 +76,11 @@ bool SessionManager::IsNamed(uint64_t id)
 	return it != byId_.end() && it->second->IsNamed();
 }
 
+std::string SessionManager::GetName(uint64_t sid)
+{
+	return byId_[sid]->GetName();
+}
+
 bool SessionManager::SetName(uint64_t id, std::string name)
 {
 	std::unique_lock g(lock_); 

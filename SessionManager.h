@@ -28,6 +28,7 @@ public:
     bool SendTo(uint64_t id, const char* data, int len);
     void SendToFriends(uint64_t userId, const char* data, int len);
     bool IsNamed(uint64_t id);
+    std::string GetName(uint64_t sid);
     bool SetName(uint64_t id, std::string name);
     void SendRosterTo(uint64_t id);
 
