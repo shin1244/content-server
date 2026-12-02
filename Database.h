@@ -1,6 +1,8 @@
 #pragma once
 #include <string>
 #include <cstdint>
+#include <vector>
+#include <optional>
 #include <pqxx/pqxx>
 #include "Types.h"
 
@@ -19,6 +21,16 @@ struct EnhanceResult
     int      power;
     uint64_t gold;
     uint64_t  totalPower;
+};
+
+struct TradeResult
+{
+    enum class Status { Success, NoGold, NotOwned };
+
+    Status   status;
+    uint64_t failUserId = 0;    // who caused NoGold/NotOwned (0 on Success)
+    uint64_t totalPowerA = 0;   // for ranking update
+    uint64_t totalPowerB = 0;
 };
 
 struct FriendList {
@@ -48,6 +60,11 @@ public:
     std::optional<Item> GetItem(uint64_t userId, uint64_t itemId);
     EnhanceResult EnhanceItem(uint64_t userId, uint64_t itemId,
         uint64_t cost, bool success, double mult);
+
+    // One transaction: swap gold + item ownership between A and B, recompute power.
+    // Fails as a whole (rollback) if either side lacks gold or no longer owns an item.
+    TradeResult ExecuteTrade(uint64_t userA, const TradeOffer& a,
+        uint64_t userB, const TradeOffer& b);
 
     std::vector<RankEntry> GetAllPower();
 

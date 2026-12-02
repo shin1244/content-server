@@ -587,7 +587,10 @@ void Consumer::RewardChat(uint64_t sessionId)
 // msg.sessionId = 이 샤드의 유저(나), msg.fromSid = 보낸 유저
 void Consumer::HandleInternal(ShardMsg& msg)
 {
-    if (msg.type == MsgType::TradeDisconnect) return;   // TODO: 접속 종료 처리
+    if (msg.type == MsgType::TradeDisconnect) {
+        if (FindTrade(msg.sessionId)) HandleTradeCancel(msg.sessionId);
+        return;
+    }
 
     const uint64_t me = msg.sessionId;
     const uint64_t from = msg.fromSid;

@@ -33,6 +33,8 @@ enum class MsgType : uint8_t
     TradeCancel,
     TradeConnect,
     TradeDisconnect,
+    TradeOp,            // guest -> home : guest's /t command text in pkt (item/gold/ok)
+    TradeDone,          // home -> guest : trade finished, result text in pkt
 };
 
 struct ShardMsg

@@ -14,9 +14,17 @@
 //   Trading   : both sides connected
 enum class TradePhase : uint8_t { None, Requested, Invited, Trading };
 
+// The trade room (both offers) lives only in the requester's shard (= home).
+// The guest forwards its /t item|gold|ok to home via MsgType::TradeOp.
 struct TradeState {
-    TradePhase phase = TradePhase::None;
-    uint64_t   partnerSid = 0;
+    TradePhase  phase = TradePhase::None;
+    uint64_t    partnerSid = 0;
+    std::string partnerName;            // kept so messages still work after partner disconnects
+    bool        isHome = false;         // true on the requester side once Trading
+
+    // home only
+    TradeOffer  mine;
+    TradeOffer  partner;
 };
 
 class Consumer
@@ -62,6 +70,26 @@ private:
     TradeState* FindTrade(uint64_t sid);
     void PostTrade(MsgType type, uint64_t toSid, uint64_t fromSid);
     void EndTrade(uint64_t sid, const std::string& reason);
+
+    // ---- trade room (phase == Trading) ----
+    // /t item <id> | /t gold <n> | /t ok  while Trading.
+    // home  -> ApplyTradeOp directly
+    // guest -> PostTradeText(TradeOp, partnerSid, senderId, text)
+    void HandleTradeRoom(uint64_t senderId, std::istringstream& iss);
+
+    // Runs on the home shard only. actorSid == homeSid -> room.mine, else -> room.partner.
+    // Any item/gold change resets both ok flags. Both ok -> ExecuteTrade.
+    void ApplyTradeOp(uint64_t homeSid, uint64_t actorSid, std::istringstream& iss);
+
+    // Send the current offers of both sides to both users.
+    void ShowTradeRoom(uint64_t homeSid, const TradeState& room);
+
+    // DB transaction + ranking update + result to both.
+    // Erase home state, then PostTradeText(TradeDone, guest, home, result).
+    void ExecuteTrade(uint64_t homeSid, TradeState& room);
+
+    // PostTrade + text payload in msg.pkt (TradeOp / TradeDone).
+    void PostTradeText(MsgType type, uint64_t toSid, uint64_t fromSid, const std::string& text);
 
     Ranking* ranking_ = nullptr;
     Database* db_ = nullptr;

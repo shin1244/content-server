@@ -23,11 +23,18 @@ void SessionManager::InitShards(size_t n)
 
 void SessionManager::Destroy(Session* s)
 {
-	std::unique_lock g(lock_);
-	byId_.erase(s->GetId());
-	byName_.erase(s->GetName());
-	byUserId_.erase(s->GetUserId());
-	pool_.Free(s->GetIndex());
+	const uint64_t sid = s->GetId();
+	{
+		std::unique_lock g(lock_);
+		byId_.erase(sid);
+		byName_.erase(s->GetName());
+		byUserId_.erase(s->GetUserId());
+		pool_.Free(s->GetIndex());
+	}
+
+	ShardMsg msg;
+	msg.type = MsgType::TradeDisconnect;
+	Post(sid, msg);
 }
 
 void SessionManager::Broadcast(char* data, int len)
@@ -78,9 +85,7 @@ bool SessionManager::IsNamed(uint64_t id)
 
 std::string SessionManager::GetName(uint64_t sid)
 {
-	std::shared_lock g(lock_);
-	auto it = byId_.find(sid);
-	return it == byId_.end() ? std::string{} : it->second->GetName();
+	return byId_[sid]->GetName();
 }
 
 bool SessionManager::SetName(uint64_t id, std::string name)
