@@ -23,10 +23,7 @@ int main()
         return 1;
     }
     Ranking ranking(redisEnv, 8);
-    if (!ranking.Ping()) {
-        std::cerr << "[Error] Redis 연결 실패\n";
-        return 1;
-    }
+    if (!ranking.Ping()) return 1;      // 실패 사유는 Ping()이 출력
 
     try {
         Database bootDb(dsnEnv);

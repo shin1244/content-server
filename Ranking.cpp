@@ -5,7 +5,14 @@ Ranking::Ranking(const std::string& uri, size_t poolSize)
 
 bool Ranking::Ping()
 {
-    return redis_.ping() == "PONG";
+    try {
+        redis_.ping();
+        return true;
+    }
+    catch (const std::exception& e) {
+        std::cerr << "[Error] Redis 연결 실패: " << e.what() << "\n";
+        return false;
+    }
 }
 
 void Ranking::Update(uint64_t userId, uint64_t totalPower)

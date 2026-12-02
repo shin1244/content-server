@@ -146,8 +146,14 @@ func recvLoop(conn net.Conn, ui *ChatUI) {
 // handleControl 은 id==0 시스템 메시지를 해석한다.
 //
 //	"NICK <id> <name>" -> id->name 맵 갱신 (스냅샷/델타 공용)
+//	"clear"            -> 채팅 화면 비우기 (거래 화면 전환용)
 //	그 외              -> 시스템 메시지로 출력
 func (ui *ChatUI) handleControl(payload string) {
+	if payload == "clear" {
+		ui.clearMessages()
+		return
+	}
+
 	parts := strings.SplitN(payload, " ", 3)
 
 	if len(parts) == 3 && parts[0] == "NICK" {
@@ -385,6 +391,15 @@ func (ui *ChatUI) addMessage(raw string) {
 // (예: "gold 좀 주세요" 가 인벤토리 메시지처럼 초록으로 보이는 문제)
 func (ui *ChatUI) addChat(raw string) {
 	ui.appendLines(raw, func(string) tcell.Style { return styleDefault })
+}
+
+// clearMessages 는 지금까지 쌓인 메시지를 모두 지운다.
+func (ui *ChatUI) clearMessages() {
+	ui.mu.Lock()
+	ui.messages = ui.messages[:0]
+	ui.mu.Unlock()
+
+	ui.draw()
 }
 
 // appendLines 는 메시지를 줄 단위로 쪼개 styleFor 가 정한 색으로 넣는다.

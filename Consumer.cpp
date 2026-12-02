@@ -48,12 +48,13 @@ void Consumer::Handle(ShardMsg& msg)
         if (!session_manager_->IsNamed(sessionId)) { SendError(sessionId, "name plz."); return; }
         
 
-        // 거래 중
-        auto it = trades_.find(sessionId);
-        if (it != trades_.end() && (it->second.phase == TradePhase::Trading || it->second.phase == TradePhase::Requested))
+        // 거래 중이면 상대에게만 보냄
+        // (Requested는 상대가 아직 수락 안 한 상태라 제외. 바쁜 상대에게 채팅이 새는 걸 막음)
+        TradeState* trade = FindTrade(sessionId);
+        if (trade && trade->phase == TradePhase::Trading)
         {
             Packet out = MakePacket(static_cast<unsigned short>(sessionId), "[trade] " + text);
-            session_manager_->SendTo(it->second.partnerSid, reinterpret_cast<const char*>(&out), out.header.size);
+            session_manager_->SendTo(trade->partnerSid, reinterpret_cast<const char*>(&out), out.header.size);
             SendPacket(sessionId, out);
             return;
         }
@@ -86,6 +87,7 @@ void Consumer::Handle(ShardMsg& msg)
     else if (cmd == "/i")   HandleInventory(sessionId, iss);
     else if (cmd == "/r")   HandleRanking(sessionId, iss);
     else if (cmd == "/t")   HandleTrade(sessionId, iss);
+    else if (cmd == "/x")   HandleTradeCancel(sessionId);
 }
 
 // -------------------------------------
@@ -412,19 +414,60 @@ void Consumer::HandleEnhance(uint64_t senderId, std::istringstream& iss)
     }
 }
 
+// -------------------------------------
+//              거래 기능
+// -------------------------------------
+//
+// /t <name> : 거래 요청. 나를 초대한 상대에게 치면 수락
+// /x        : 요청 취소 / 초대 거절 / 거래 종료
+//
+// 내 상태(trades_[나])만 직접 바꾸고, 상대 상태는 ShardMsg로 상대 샤드에 맡긴다.
+
 void Consumer::HandleTrade(uint64_t senderId, std::istringstream& iss)
 {
-    std::string command;
-    iss >> command;
+    std::string targetName;
+    iss >> targetName;
+    if (targetName.empty()) { SendError(senderId, "usage: /t <name> | /x"); return; }
 
-    uint64_t id = session_manager_->FindByName(command);
+    const uint64_t targetId = session_manager_->FindByName(targetName);
+    if (targetId == 0)        { SendError(senderId, "no such user"); return; }
+    if (targetId == senderId) { SendError(senderId, "cannot trade with yourself"); return; }
 
-    ShardMsg msg;
-    msg.type = MsgType::TradeRequest;
-    msg.fromSid = senderId;
-    session_manager_->Post(id, msg);
-    trades_[senderId].partnerSid = id;
-    trades_[senderId].phase = TradePhase::Requested;
+    TradeState* me = FindTrade(senderId);
+
+    if (me && (me->phase == TradePhase::Requested || me->phase == TradePhase::Trading)) {
+        SendError(senderId, "already trading (cancel: /x)");
+        return;
+    }
+
+    // 나를 초대한 상대에게 /t → 수락
+    if (me && me->phase == TradePhase::Invited && me->partnerSid == targetId)
+    {
+        me->phase = TradePhase::Trading;
+        SendError(senderId, "clear");
+        SendError(senderId, "Trade Connect " + targetName);
+        PostTrade(MsgType::TradeConnect, targetId, senderId);
+        return;
+    }
+
+    // 다른 사람의 초대를 받은 상태에서 새로 요청하면 그 초대는 거절 처리
+    if (me && me->phase == TradePhase::Invited)
+        PostTrade(MsgType::TradeReject, me->partnerSid, senderId);
+
+    trades_[senderId] = { TradePhase::Requested, targetId };
+    SendError(senderId, "clear");
+    SendError(senderId, "Trade Request sent to " + targetName + "  (cancel: /x)");
+    PostTrade(MsgType::TradeRequest, targetId, senderId);
+}
+
+void Consumer::HandleTradeCancel(uint64_t senderId)
+{
+    TradeState* me = FindTrade(senderId);
+    if (!me) { SendError(senderId, "not trading"); return; }
+
+    const uint64_t partner = me->partnerSid;    // EndTrade가 지우기 전에 저장
+    EndTrade(senderId, "trade canceled");
+    PostTrade(MsgType::TradeCancel, partner, senderId);
 }
 
 void Consumer::HandleRanking(uint64_t senderId, std::istringstream& iss)
@@ -540,22 +583,75 @@ void Consumer::RewardChat(uint64_t sessionId)
     }
 }
 
+// 다른 샤드(또는 같은 샤드)에서 온 거래 메시지
+// msg.sessionId = 이 샤드의 유저(나), msg.fromSid = 보낸 유저
 void Consumer::HandleInternal(ShardMsg& msg)
 {
-    if (msg.type == MsgType::TradeDisconnect || msg.sessionId == msg.fromSid) { return; }
+    if (msg.type == MsgType::TradeDisconnect) return;   // TODO: 접속 종료 처리
 
-    if (!session_manager_->IsNamed(msg.sessionId)) {
-        return;
-    }
+    const uint64_t me = msg.sessionId;
+    const uint64_t from = msg.fromSid;
+
+    if (!session_manager_->IsNamed(me)) return;
+
+    TradeState* st = FindTrade(me);
+    const bool fromPartner = st && st->partnerSid == from;
+    const std::string fromName = session_manager_->GetName(from);
 
     switch (msg.type)
     {
-    case MsgType::TradeRequest: 
-        SendError(msg.sessionId, "Request Trade " + session_manager_->GetName(msg.fromSid));
+    case MsgType::TradeRequest:
+        // 이미 다른 거래가 있으면 덮어쓰지 않고 요청자에게 거절을 돌려보냄
+        if (st) {
+            PostTrade(MsgType::TradeReject, from, me);
+            break;
+        }
+        trades_[me] = { TradePhase::Invited, from };
+        SendError(me, "Request Trade " + fromName + "  (accept: /t " + fromName + ", reject: /x)");
         break;
-    case MsgType::TradeAccept:  break;
-    case MsgType::TradeReject:  break;
-    case MsgType::TradeCancel:  break;
+
+    case MsgType::TradeConnect:
+        if (fromPartner && st->phase == TradePhase::Requested) {
+            st->phase = TradePhase::Trading;
+            SendError(me, "Trade Connect " + fromName);
+        }
+        else {
+            // 그새 취소했거나 다른 상대로 바꿈 → 수락한 쪽이 Trading에 갇히지 않게 취소 통보
+            PostTrade(MsgType::TradeCancel, from, me);
+        }
+        break;
+
+    case MsgType::TradeReject:
+        if (fromPartner && st->phase == TradePhase::Requested)
+            EndTrade(me, "trade rejected by " + fromName);
+        break;
+
+    case MsgType::TradeCancel:
+        if (fromPartner)
+            EndTrade(me, "trade canceled by " + fromName);
+        break;
+
     default: break;
     }
+}
+
+TradeState* Consumer::FindTrade(uint64_t sid)
+{
+    auto it = trades_.find(sid);
+    return it == trades_.end() ? nullptr : &it->second;
+}
+
+void Consumer::PostTrade(MsgType type, uint64_t toSid, uint64_t fromSid)
+{
+    ShardMsg msg;
+    msg.type = type;
+    msg.fromSid = fromSid;
+    session_manager_->Post(toSid, msg);
+}
+
+// 공통: 내 상태 정리 + 나에게 알림. 상대에게 알리는 건 호출하는 쪽 책임
+void Consumer::EndTrade(uint64_t sid, const std::string& reason)
+{
+    trades_.erase(sid);
+    SendError(sid, reason);
 }

@@ -1,4 +1,8 @@
 #pragma once
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <algorithm>
 
 const int HEADER_SIZE = 4;
 
@@ -10,8 +14,6 @@ struct Packet
 	char message[256];
 };
 #pragma pack(pop)
-
-enum class MsgSrc : uint8_t { Client, TradeRequest };
 
 inline Packet MakePacket(unsigned short id, const std::string& msg)
 {
@@ -27,9 +29,9 @@ enum class MsgType : uint8_t
 {
     Client,
     TradeRequest,
-    TradeAccept,
     TradeReject,
     TradeCancel,
+    TradeConnect,
     TradeDisconnect,
 };
 

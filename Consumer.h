@@ -7,11 +7,16 @@
 #include "Ranking.h"
 #include <random>
 
-enum class TradePhase : uint8_t { Requested, Invited, Trading };
+// Each shard only keeps the trade state of its own sessions.
+// The partner's state lives in the partner's shard and changes only via ShardMsg.
+//   Requested : I sent a request, waiting for the partner
+//   Invited   : the partner sent me a request
+//   Trading   : both sides connected
+enum class TradePhase : uint8_t { None, Requested, Invited, Trading };
 
 struct TradeState {
-    TradePhase phase;
-    uint64_t   partnerSid;
+    TradePhase phase = TradePhase::None;
+    uint64_t   partnerSid = 0;
 };
 
 class Consumer
@@ -39,7 +44,9 @@ private:
     void HandleInventory(uint64_t senderId, std::istringstream& iss);
     void ShowInventory(uint64_t senderId);
     void HandleEnhance(uint64_t senderId, std::istringstream& iss);
+
     void HandleTrade(uint64_t senderId, std::istringstream& iss);
+    void HandleTradeCancel(uint64_t senderId);
 
     void HandleRanking(uint64_t senderId, std::istringstream& iss);
     void ShowRanker(uint64_t senderId);
@@ -52,7 +59,11 @@ private:
 
     void HandleInternal(ShardMsg& msg);
 
-    Ranking* ranking_;
+    TradeState* FindTrade(uint64_t sid);
+    void PostTrade(MsgType type, uint64_t toSid, uint64_t fromSid);
+    void EndTrade(uint64_t sid, const std::string& reason);
+
+    Ranking* ranking_ = nullptr;
     Database* db_ = nullptr;
     MPMCQueue<ShardMsg>* queue_ = nullptr;
     SessionManager* session_manager_ = nullptr;
