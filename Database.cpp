@@ -310,3 +310,66 @@ std::vector<RankEntry> Database::GetAllPower()
     return out;
 }
 
+// Swap gold + items between A and B in one transaction.
+// Any failure returns before commit -> pqxx::work destructor rolls everything back.
+TradeResult Database::ExecuteTrade(uint64_t userA, const TradeOffer& a,
+    uint64_t userB, const TradeOffer& b)
+{
+    pqxx::work tx(conn_);
+
+    // Lock both users in a fixed order (user_id) so two trades can't deadlock each other
+    tx.exec("SELECT user_id FROM users WHERE user_id IN ($1, $2) ORDER BY user_id FOR UPDATE",
+        pqxx::params{ userA, userB });
+
+    // 1) Ownership check for every offered item (and lock the rows)
+    auto ownsAll = [&](uint64_t owner, const TradeOffer& o) {
+        for (uint64_t itemId : o.items) {
+            pqxx::result r = tx.exec(
+                "SELECT 1 FROM items WHERE item_id = $1 AND owner_id = $2 FOR UPDATE",
+                pqxx::params{ itemId, owner });
+            if (r.empty()) return false;
+        }
+        return true;
+    };
+    if (!ownsAll(userA, a)) return { TradeResult::Status::NotOwned, userA };
+    if (!ownsAll(userB, b)) return { TradeResult::Status::NotOwned, userB };
+
+    // 2) Take gold from both sides (conditional: fails if short)
+    auto takeGold = [&](uint64_t user, uint64_t amount) {
+        if (amount == 0) return true;
+        return tx.exec(
+            "UPDATE users SET gold = gold - $2 WHERE user_id = $1 AND gold >= $2",
+            pqxx::params{ user, amount }).affected_rows() == 1;
+    };
+    if (!takeGold(userA, a.gold)) return { TradeResult::Status::NoGold, userA };
+    if (!takeGold(userB, b.gold)) return { TradeResult::Status::NoGold, userB };
+
+    // 3) Give gold
+    auto giveGold = [&](uint64_t user, uint64_t amount) {
+        if (amount == 0) return;
+        tx.exec("UPDATE users SET gold = gold + $2 WHERE user_id = $1",
+            pqxx::params{ user, amount });
+    };
+    giveGold(userB, a.gold);
+    giveGold(userA, b.gold);
+
+    // 4) Move items (ownership already verified + locked above)
+    auto moveItems = [&](uint64_t to, const TradeOffer& o) {
+        for (uint64_t itemId : o.items)
+            tx.exec("UPDATE items SET owner_id = $2 WHERE item_id = $1",
+                pqxx::params{ itemId, to });
+    };
+    moveItems(userB, a);
+    moveItems(userA, b);
+
+    // 5) Recompute total power for ranking
+    auto totalPower = [&](uint64_t user) {
+        return tx.exec("SELECT COALESCE(SUM(power), 0) FROM items WHERE owner_id = $1",
+            pqxx::params{ user }).one_row()[0].as<uint64_t>();
+    };
+    const uint64_t pa = totalPower(userA);
+    const uint64_t pb = totalPower(userB);
+
+    tx.commit();
+    return { TradeResult::Status::Success, 0, pa, pb };
+}

@@ -362,6 +362,12 @@ void Consumer::ShowInventory(uint64_t senderId)
 
 void Consumer::HandleEnhance(uint64_t senderId, std::istringstream& iss)
 {
+    // 거래 중 강화 금지 (올린 아이템/골드가 바뀌는 것 방지)
+    if (TradeState* t = FindTrade(senderId); t && t->phase == TradePhase::Trading) {
+        SendError(senderId, "cannot enhance while trading");
+        return;
+    }
+
     uint64_t itemId = 0;
     if (!(iss >> itemId)) { SendError(senderId, "usage: /i enh <itemId>"); return; }
 
@@ -418,13 +424,28 @@ void Consumer::HandleEnhance(uint64_t senderId, std::istringstream& iss)
 //              거래 기능
 // -------------------------------------
 //
-// /t <name> : 거래 요청. 나를 초대한 상대에게 치면 수락
-// /x        : 요청 취소 / 초대 거절 / 거래 종료
+// /t <name>     : 거래 요청. 나를 초대한 상대에게 치면 수락
+// /t item <id>  : (거래 중) 아이템 올리기
+// /t gold <n>   : (거래 중) 골드 제시 (덮어쓰기)
+// /t reset      : (거래 중) 내 제시 비우기
+// /t ok         : (거래 중) 확정. 둘 다 ok면 실행
+// /x            : 요청 취소 / 초대 거절 / 거래 종료
 //
 // 내 상태(trades_[나])만 직접 바꾸고, 상대 상태는 ShardMsg로 상대 샤드에 맡긴다.
+// 거래방(양쪽 제시)은 sid가 작은 쪽(home) 샤드에만 있다.
+
+static const char* TRADE_ROOM_USAGE = "/t item <id> | /t gold <n> | /t reset | /t ok | /x";
 
 void Consumer::HandleTrade(uint64_t senderId, std::istringstream& iss)
 {
+    TradeState* me = FindTrade(senderId);
+
+    // 거래 중이면 /t 뒤는 이름이 아니라 거래방 명령 ("item"도 닉네임이 될 수 있어서 먼저 분기)
+    if (me && me->phase == TradePhase::Trading) {
+        HandleTradeRoom(senderId, iss);
+        return;
+    }
+
     std::string targetName;
     iss >> targetName;
     if (targetName.empty()) { SendError(senderId, "usage: /t <name> | /x"); return; }
@@ -433,9 +454,7 @@ void Consumer::HandleTrade(uint64_t senderId, std::istringstream& iss)
     if (targetId == 0)        { SendError(senderId, "no such user"); return; }
     if (targetId == senderId) { SendError(senderId, "cannot trade with yourself"); return; }
 
-    TradeState* me = FindTrade(senderId);
-
-    if (me && (me->phase == TradePhase::Requested || me->phase == TradePhase::Trading)) {
+    if (me && me->phase == TradePhase::Requested) {
         SendError(senderId, "already trading (cancel: /x)");
         return;
     }
@@ -445,7 +464,7 @@ void Consumer::HandleTrade(uint64_t senderId, std::istringstream& iss)
     {
         me->phase = TradePhase::Trading;
         SendError(senderId, "clear");
-        SendError(senderId, "Trade Connect " + targetName);
+        SendError(senderId, "Trade Connect " + targetName + "\n" + TRADE_ROOM_USAGE);
         PostTrade(MsgType::TradeConnect, targetId, senderId);
         return;
     }
@@ -454,7 +473,7 @@ void Consumer::HandleTrade(uint64_t senderId, std::istringstream& iss)
     if (me && me->phase == TradePhase::Invited)
         PostTrade(MsgType::TradeReject, me->partnerSid, senderId);
 
-    trades_[senderId] = { TradePhase::Requested, targetId };
+    trades_[senderId] = { TradePhase::Requested, targetId, targetName };
     SendError(senderId, "clear");
     SendError(senderId, "Trade Request sent to " + targetName + "  (cancel: /x)");
     PostTrade(MsgType::TradeRequest, targetId, senderId);
@@ -609,14 +628,14 @@ void Consumer::HandleInternal(ShardMsg& msg)
             PostTrade(MsgType::TradeReject, from, me);
             break;
         }
-        trades_[me] = { TradePhase::Invited, from };
+        trades_[me] = { TradePhase::Invited, from, fromName };
         SendError(me, "Request Trade " + fromName + "  (accept: /t " + fromName + ", reject: /x)");
         break;
 
     case MsgType::TradeConnect:
         if (fromPartner && st->phase == TradePhase::Requested) {
             st->phase = TradePhase::Trading;
-            SendError(me, "Trade Connect " + fromName);
+            SendError(me, "Trade Connect " + st->partnerName + "\n" + TRADE_ROOM_USAGE);
         }
         else {
             // 그새 취소했거나 다른 상대로 바꿈 → 수락한 쪽이 Trading에 갇히지 않게 취소 통보
@@ -624,14 +643,28 @@ void Consumer::HandleInternal(ShardMsg& msg)
         }
         break;
 
+    // partnerName 사용: 상대가 접속을 끊어 GetName이 빈 문자열이어도 이름이 나옴
     case MsgType::TradeReject:
         if (fromPartner && st->phase == TradePhase::Requested)
-            EndTrade(me, "trade rejected by " + fromName);
+            EndTrade(me, "trade rejected by " + st->partnerName);
         break;
 
     case MsgType::TradeCancel:
         if (fromPartner)
-            EndTrade(me, "trade canceled by " + fromName);
+            EndTrade(me, "trade canceled by " + st->partnerName);
+        break;
+
+    // guest → home : guest가 친 /t item|gold|reset|ok
+    case MsgType::TradeOp:
+        if (fromPartner && st->phase == TradePhase::Trading) {
+            std::istringstream op(std::string(msg.pkt.message, msg.pkt.header.size - HEADER_SIZE));
+            ApplyTradeOp(me, from, op);
+        }
+        break;
+
+    // home → guest : 거래 성사. 결과 메시지는 home이 이미 직접 보냈고 여기선 상태만 정리
+    case MsgType::TradeDone:
+        if (fromPartner) trades_.erase(me);
         break;
 
     default: break;
@@ -657,4 +690,160 @@ void Consumer::EndTrade(uint64_t sid, const std::string& reason)
 {
     trades_.erase(sid);
     SendError(sid, reason);
+}
+
+void Consumer::PostTradeText(MsgType type, uint64_t toSid, uint64_t fromSid, const std::string& text)
+{
+    ShardMsg msg;
+    msg.type = type;
+    msg.fromSid = fromSid;
+    msg.pkt = MakePacket(0, text);
+    session_manager_->Post(toSid, msg);
+}
+
+// Trading 중 /t item|gold|ok : 방은 sid가 작은 쪽(home) 샤드에만 있음
+//   내가 home  → 여기서 바로 적용
+//   내가 guest → 명령 텍스트를 그대로 home으로 넘김
+void Consumer::HandleTradeRoom(uint64_t senderId, std::istringstream& iss)
+{
+    TradeState* ts = FindTrade(senderId);
+    if (!ts || ts->phase != TradePhase::Trading) return;
+
+    const uint64_t home = std::min<uint64_t>(senderId, ts->partnerSid);
+    if (home == senderId) {
+        ApplyTradeOp(home, senderId, iss);
+        return;
+    }
+
+    std::string rest;
+    iss >> std::ws;
+    std::getline(iss, rest);
+    if (rest.empty()) { SendError(senderId, std::string("usage: ") + TRADE_ROOM_USAGE); return; }
+
+    PostTradeText(MsgType::TradeOp, home, senderId, rest);
+}
+
+// home 샤드에서만 실행. 거래방을 바꾸는 유일한 함수
+//   homeSid  : 방 주인 (trades_[homeSid]에 mine/partner)
+//   actorSid : 명령을 친 사람 (home 본인 또는 guest)
+void Consumer::ApplyTradeOp(uint64_t homeSid, uint64_t actorSid, std::istringstream& iss)
+{
+    // 그사이 취소됐거나, 옛 상대의 메시지가 늦게 왔을 수 있음
+    TradeState* room = FindTrade(homeSid);
+    if (!room || room->phase != TradePhase::Trading) return;
+    if (actorSid != homeSid && actorSid != room->partnerSid) return;
+
+    TradeOffer& offer = (actorSid == homeSid) ? room->mine : room->partner;
+    const uint64_t userId = session_manager_->GetUserId(actorSid);
+
+    std::string sub;
+    iss >> sub;
+
+    // 여기 검사는 빠른 피드백용. 최종 보장은 Database::ExecuteTrade 트랜잭션
+    try {
+        if (sub == "item") {
+            uint64_t itemId = 0;
+            if (!(iss >> itemId)) { SendError(actorSid, "usage: /t item <id>"); return; }
+            if (!db_->GetItem(userId, itemId)) { SendError(actorSid, "no such item"); return; }
+            if (std::find(offer.items.begin(), offer.items.end(), itemId) != offer.items.end()) {
+                SendError(actorSid, "already added");
+                return;
+            }
+            offer.items.push_back(itemId);
+        }
+        else if (sub == "gold") {
+            uint64_t gold = 0;
+            if (!(iss >> gold)) { SendError(actorSid, "usage: /t gold <n>"); return; }
+            if (db_->GetGold(userId) < gold) { SendError(actorSid, "not enough gold"); return; }
+            offer.gold = gold;                          // 누적이 아니라 덮어쓰기
+        }
+        else if (sub == "reset") {
+            offer.items.clear();
+            offer.gold = 0;
+        }
+        else if (sub == "ok") {
+            offer.ok = true;
+            if (room->mine.ok && room->partner.ok) {
+                ExecuteTrade(homeSid, *room);           // 성공 시 trades_.erase → room 무효
+                return;                                 // 이후 room 사용 금지
+            }
+            ShowTradeRoom(homeSid, *room);
+            return;
+        }
+        else {
+            SendError(actorSid, std::string("usage: ") + TRADE_ROOM_USAGE);
+            return;
+        }
+    }
+    catch (const std::exception& e) {
+        std::cerr << "[DB] trade op failed: " << e.what() << "\n";
+        SendError(actorSid, "server error");
+        return;
+    }
+
+    // 제시가 바뀌면 양쪽 확정 해제 (상대가 ok한 뒤 몰래 바꾸는 것 방지)
+    room->mine.ok = room->partner.ok = false;
+    ShowTradeRoom(homeSid, *room);
+}
+
+// 현재 거래방을 양쪽에 보여줌
+void Consumer::ShowTradeRoom(uint64_t homeSid, const TradeState& room)
+{
+    auto line = [](const std::string& name, const TradeOffer& o) {
+        std::string s = name + (o.ok ? " [OK]" : "") + "\n  gold: " + std::to_string(o.gold) + "\n  items:";
+        if (o.items.empty()) s += " -";
+        for (uint64_t id : o.items) s += " " + std::to_string(id);
+        return s + "\n";
+    };
+
+    const std::string text = "-- trade --\n"
+        + line(session_manager_->GetName(homeSid), room.mine)
+        + line(room.partnerName, room.partner);
+
+    SendError(homeSid, text);
+    SendError(room.partnerSid, text);
+}
+
+// 둘 다 ok → DB 트랜잭션. 실패하면 방은 유지하고 확정만 해제
+void Consumer::ExecuteTrade(uint64_t homeSid, TradeState& room)
+{
+    const uint64_t guestSid  = room.partnerSid;
+    const uint64_t homeUser  = session_manager_->GetUserId(homeSid);
+    const uint64_t guestUser = session_manager_->GetUserId(guestSid);
+
+    auto fail = [&](const std::string& why) {
+        room.mine.ok = room.partner.ok = false;
+        SendError(homeSid, "trade failed: " + why);
+        SendError(guestSid, "trade failed: " + why);
+    };
+
+    // guest가 막 나감 (TradeCancel이 아직 큐에서 오는 중)
+    if (homeUser == 0 || guestUser == 0) { fail("partner left"); return; }
+
+    TradeResult r;
+    try {
+        r = db_->ExecuteTrade(homeUser, room.mine, guestUser, room.partner);
+    }
+    catch (const std::exception& e) {
+        std::cerr << "[DB] trade failed: " << e.what() << "\n";
+        fail("server error");
+        return;
+    }
+
+    if (r.status != TradeResult::Status::Success) {
+        const std::string who = (r.failUserId == homeUser)
+            ? session_manager_->GetName(homeSid) : room.partnerName;
+        fail(who + (r.status == TradeResult::Status::NoGold
+            ? " has not enough gold" : " no longer owns an item") + "  (/t reset)");
+        return;
+    }
+
+    ranking_->Update(homeUser, r.totalPowerA);
+    ranking_->Update(guestUser, r.totalPowerB);
+
+    // room은 trades_[homeSid]의 참조라 erase 후엔 못 씀. 필요한 값은 위에서 꺼내둠
+    const std::string done = "trade complete!";
+    EndTrade(homeSid, done);
+    SendError(guestSid, done);                          // guest가 그새 /x 했어도 결과는 알 수 있게 직접 전송
+    PostTrade(MsgType::TradeDone, guestSid, homeSid);   // guest 샤드의 상태 정리
 }
