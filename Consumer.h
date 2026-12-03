@@ -56,6 +56,12 @@ private:
     void HandleTrade(uint64_t senderId, std::istringstream& iss);
     void HandleTradeCancel(uint64_t senderId);
 
+    void HandleMail(uint64_t senderId, std::istringstream& iss);
+
+    void HandleMailSend(uint64_t senderId, std::istringstream& iss);
+    void HandleMailList(uint64_t senderId);
+    void HandleMailGet(uint64_t senderId, std::istringstream& iss);
+
     void HandleRanking(uint64_t senderId, std::istringstream& iss);
     void ShowRanker(uint64_t senderId);
     void ShowMyRank(uint64_t senderId);

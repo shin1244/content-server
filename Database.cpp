@@ -364,3 +364,182 @@ TradeResult Database::ExecuteTrade(uint64_t userA, const TradeOffer& a,
     tx.commit();
     return { TradeResult::Status::Success, 0, pa, pb };
 }
+
+// -------------------------------------
+//              우편
+// -------------------------------------
+
+static uint64_t TotalPower(pqxx::work& tx, uint64_t userId)
+{
+    return tx.exec("SELECT COALESCE(SUM(power), 0) FROM items WHERE owner_id = $1",
+        pqxx::params{ userId }).one_row()[0].as<uint64_t>();
+}
+
+// 골드 지급 + 새 아이템 생성 (전체 우편 보상)
+static void GiveReward(pqxx::work& tx, uint64_t userId, uint64_t gold, int newItems)
+{
+    if (gold > 0)
+        tx.exec("UPDATE users SET gold = gold + $2 WHERE user_id = $1",
+            pqxx::params{ userId, gold });
+    if (newItems > 0)
+        tx.exec("INSERT INTO items(owner_id) SELECT $1 FROM generate_series(1, $2)",
+            pqxx::params{ userId, newItems });
+}
+
+SendMailResult Database::SendMail(uint64_t senderId, const std::string& receiverName,
+    const std::string& body, uint64_t gold, uint64_t itemId)
+{
+    pqxx::work tx(conn_);
+
+    pqxx::result recv = tx.exec("SELECT user_id FROM users WHERE user_name = $1",
+        pqxx::params{ receiverName });
+    if (recv.empty()) return { SendMailResult::Status::NoReceiver };
+    const uint64_t receiverId = recv[0][0].as<uint64_t>();
+
+    // 골드 0이어도 실행: 보낸 사람 행을 먼저 잠가서 거래와 잠금 순서(users -> items)를 맞춤
+    if (tx.exec("UPDATE users SET gold = gold - $2 WHERE user_id = $1 AND gold >= $2",
+        pqxx::params{ senderId, gold }).affected_rows() != 1)
+        return { SendMailResult::Status::NoGold };
+
+    const uint64_t mailId = tx.exec(
+        "INSERT INTO mails(sender_id, receiver_id, body, gold) VALUES($1, $2, $3, $4) RETURNING mail_id",
+        pqxx::params{ senderId, receiverId, body, gold }).one_row()[0].as<uint64_t>();
+
+    uint64_t power = 0;
+    if (itemId != 0) {
+        // 우편에 실린 동안 주인 없음. 0행 = 내 아이템이 아님 -> 롤백
+        if (tx.exec("UPDATE items SET owner_id = NULL, mail_id = $3 WHERE item_id = $1 AND owner_id = $2",
+            pqxx::params{ itemId, senderId, mailId }).affected_rows() != 1)
+            return { SendMailResult::Status::NotOwned };
+        power = TotalPower(tx, senderId);
+    }
+
+    tx.commit();
+    return { SendMailResult::Status::Success, power };
+}
+
+MailList Database::ListMails(uint64_t userId)
+{
+    pqxx::work tx(conn_);
+    MailList out;
+
+    pqxx::result p = tx.exec(
+        "SELECT m.mail_id, u.user_name, m.body, m.gold, i.item_id, i.enhance_level, i.power "
+        "FROM mails m "
+        "JOIN users u ON u.user_id = m.sender_id "
+        "LEFT JOIN items i ON i.mail_id = m.mail_id "
+        "WHERE m.receiver_id = $1 AND m.claimed_at IS NULL "
+        "ORDER BY m.mail_id",
+        pqxx::params{ userId });
+    for (const auto& row : p) {
+        MailInfo m{ row[0].as<uint64_t>(), row[1].as<std::string>(),
+                    row[2].as<std::string>(), row[3].as<uint64_t>() };
+        if (!row[4].is_null())
+            m.item = Item{ row[4].as<uint64_t>(), row[5].as<int>(), row[6].as<int>() };
+        out.personal.push_back(std::move(m));
+    }
+
+    // 만료 전 + 내가 아직 안 받은 것
+    pqxx::result g = tx.exec(
+        "SELECT g.global_mail_id, g.body, g.gold, g.item_count "
+        "FROM global_mails g "
+        "WHERE g.expires_at > now() AND NOT EXISTS ("
+        "  SELECT 1 FROM global_mail_claims c "
+        "  WHERE c.user_id = $1 AND c.global_mail_id = g.global_mail_id) "
+        "ORDER BY g.global_mail_id",
+        pqxx::params{ userId });
+    for (const auto& row : g)
+        out.global.push_back({ row[0].as<uint64_t>(), row[1].as<std::string>(),
+                               row[2].as<uint64_t>(), row[3].as<int>() });
+
+    tx.commit();
+    return out;
+}
+
+ClaimResult Database::ClaimMail(uint64_t userId, uint64_t mailId)
+{
+    pqxx::work tx(conn_);
+
+    // claimed_at IS NULL 조건: 같은 우편을 동시에 받아도 한쪽만 1행
+    pqxx::result r = tx.exec(
+        "UPDATE mails SET claimed_at = now() "
+        "WHERE mail_id = $1 AND receiver_id = $2 AND claimed_at IS NULL RETURNING gold",
+        pqxx::params{ mailId, userId });
+    if (r.empty()) return { ClaimResult::Status::NotFound };
+
+    const uint64_t gold = r[0][0].as<uint64_t>();
+    GiveReward(tx, userId, gold, 0);
+
+    const int items = static_cast<int>(tx.exec(
+        "UPDATE items SET owner_id = $2, mail_id = NULL WHERE mail_id = $1",
+        pqxx::params{ mailId, userId }).affected_rows());
+
+    ClaimResult out{ ClaimResult::Status::Success, 1, gold, items, TotalPower(tx, userId) };
+    tx.commit();
+    return out;
+}
+
+ClaimResult Database::ClaimGlobalMail(uint64_t userId, uint64_t globalMailId)
+{
+    pqxx::work tx(conn_);
+
+    pqxx::result g = tx.exec(
+        "SELECT gold, item_count FROM global_mails WHERE global_mail_id = $1 AND expires_at > now()",
+        pqxx::params{ globalMailId });
+    if (g.empty()) return { ClaimResult::Status::NotFound };
+
+    // PK(user_id, global_mail_id) 충돌 = 이미 받음
+    if (tx.exec("INSERT INTO global_mail_claims(user_id, global_mail_id) VALUES($1, $2) ON CONFLICT DO NOTHING",
+        pqxx::params{ userId, globalMailId }).affected_rows() == 0)
+        return { ClaimResult::Status::AlreadyClaimed };
+
+    const uint64_t gold = g[0][0].as<uint64_t>();
+    const int items = g[0][1].as<int>();
+    GiveReward(tx, userId, gold, items);
+
+    ClaimResult out{ ClaimResult::Status::Success, 1, gold, items, TotalPower(tx, userId) };
+    tx.commit();
+    return out;
+}
+
+ClaimResult Database::ClaimAllMails(uint64_t userId)
+{
+    pqxx::work tx(conn_);
+    ClaimResult out{ ClaimResult::Status::Success };
+
+    // 개인 우편: 안 받은 것 전부 수령 처리 -> 아이템은 ANY로 한 번에 이동
+    std::vector<uint64_t> mailIds;
+    for (const auto& row : tx.exec(
+        "UPDATE mails SET claimed_at = now() WHERE receiver_id = $1 AND claimed_at IS NULL "
+        "RETURNING mail_id, gold",
+        pqxx::params{ userId })) {
+        mailIds.push_back(row[0].as<uint64_t>());
+        out.gold += row[1].as<uint64_t>();
+    }
+    if (!mailIds.empty())
+        out.itemCount = static_cast<int>(tx.exec(
+            "UPDATE items SET owner_id = $2, mail_id = NULL WHERE mail_id = ANY($1)",
+            pqxx::params{ mailIds, userId }).affected_rows());
+
+    // 전체 우편: 이미 받은 건 ON CONFLICT로 빠지고, 새로 들어간 것만 보상 합산
+    pqxx::row g = tx.exec(
+        "WITH claimed AS ("
+        "  INSERT INTO global_mail_claims(user_id, global_mail_id) "
+        "  SELECT $1, global_mail_id FROM global_mails WHERE expires_at > now() "
+        "  ON CONFLICT DO NOTHING RETURNING global_mail_id) "
+        "SELECT count(*)::int, COALESCE(SUM(g.gold), 0)::bigint, COALESCE(SUM(g.item_count), 0)::int "
+        "FROM claimed c JOIN global_mails g USING (global_mail_id)",
+        pqxx::params{ userId }).one_row();
+
+    out.mailCount = static_cast<int>(mailIds.size()) + g[0].as<int>();
+    if (out.mailCount == 0) return { ClaimResult::Status::NotFound };
+
+    const int newItems = g[2].as<int>();
+    out.gold += g[1].as<uint64_t>();
+    out.itemCount += newItems;
+    GiveReward(tx, userId, out.gold, newItems);
+
+    out.totalPower = TotalPower(tx, userId);
+    tx.commit();
+    return out;
+}

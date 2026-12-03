@@ -39,6 +39,49 @@ struct FriendList {
     std::vector<std::string> friends;
 };
 
+struct SendMailResult
+{
+    enum class Status { Success, NoReceiver, NoGold, NotOwned };
+
+    Status   status;
+    uint64_t totalPower = 0;
+};
+
+struct MailInfo
+{
+    uint64_t            mailId;
+    std::string         senderName;
+    std::string         body;
+    uint64_t            gold;
+    std::optional<Item> item; 
+};
+
+
+struct GlobalMailInfo
+{
+    uint64_t    globalMailId;
+    std::string body;
+    uint64_t    gold;
+    int         itemCount;
+};
+
+struct MailList
+{
+    std::vector<MailInfo>       personal;   
+    std::vector<GlobalMailInfo> global;     
+};
+
+struct ClaimResult
+{
+    enum class Status { Success, NotFound, AlreadyClaimed };
+
+    Status   status;
+    int      mailCount = 0;     
+    uint64_t gold = 0;          
+    int      itemCount = 0;     
+    uint64_t totalPower = 0;    
+};
+
 class Database
 {
 public:
@@ -65,6 +108,17 @@ public:
     // Fails as a whole (rollback) if either side lacks gold or no longer owns an item.
     TradeResult ExecuteTrade(uint64_t userA, const TradeOffer& a,
         uint64_t userB, const TradeOffer& b);
+
+    SendMailResult SendMail(uint64_t senderId, const std::string& receiverName,
+        const std::string& body, uint64_t gold, uint64_t itemId);
+
+    MailList ListMails(uint64_t userId);
+
+    ClaimResult ClaimMail(uint64_t userId, uint64_t mailId);
+
+    ClaimResult ClaimGlobalMail(uint64_t userId, uint64_t globalMailId);
+
+    ClaimResult ClaimAllMails(uint64_t userId);
 
     std::vector<RankEntry> GetAllPower();
 

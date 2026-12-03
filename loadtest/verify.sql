@@ -16,7 +16,7 @@ FROM items i
 JOIN users u ON u.user_id = i.owner_id
 WHERE u.user_name ~ '^kt[0-9]{4}$';
 
--- 3) 주인 없는 아이템 (0이어야 함)
+-- 3) 주인도 우편도 없는 아이템 (0이어야 함. 우편에 실린 아이템은 owner_id가 NULL)
 SELECT count(*) AS orphan_items
 FROM items
-WHERE owner_id IS NULL;
+WHERE owner_id IS NULL AND mail_id IS NULL;

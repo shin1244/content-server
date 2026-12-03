@@ -88,6 +88,7 @@ void Consumer::Handle(ShardMsg& msg)
     else if (cmd == "/r")   HandleRanking(sessionId, iss);
     else if (cmd == "/t")   HandleTrade(sessionId, iss);
     else if (cmd == "/x")   HandleTradeCancel(sessionId);
+    else if (cmd == "/m")   HandleMail(sessionId, iss);
 }
 
 // -------------------------------------
@@ -488,6 +489,128 @@ void Consumer::HandleTradeCancel(uint64_t senderId)
     const uint64_t partner = me->partnerSid;    // EndTrade가 지우기 전에 저장
     EndTrade(senderId, "trade canceled");
     PostTrade(MsgType::TradeCancel, partner, senderId);
+}
+
+// -------------------------------------
+//              우편
+// -------------------------------------
+
+static const char* MAIL_USAGE = "/m send <name> <gold> <itemId|-> <text> | /m list | /m get <p1|g1|all>";
+
+void Consumer::HandleMail(uint64_t senderId, std::istringstream& iss)
+{
+    std::string sub;
+    iss >> sub;
+
+    if (sub == "send")      HandleMailSend(senderId, iss);
+    else if (sub == "list") HandleMailList(senderId);
+    else if (sub == "get")  HandleMailGet(senderId, iss);
+    else SendError(senderId, MAIL_USAGE);
+}
+
+void Consumer::HandleMailSend(uint64_t senderId, std::istringstream& iss)
+{
+    // 거래 중 금지 (거래방에 올린 아이템/골드가 빠져나가는 것 방지)
+    if (TradeState* t = FindTrade(senderId); t && t->phase == TradePhase::Trading) {
+        SendError(senderId, "cannot send mail while trading");
+        return;
+    }
+
+    std::string name, itemArg, body;
+    uint64_t gold = 0;
+    if (!(iss >> name >> gold >> itemArg)) { SendError(senderId, MAIL_USAGE); return; }
+    std::getline(iss >> std::ws, body);
+
+    uint64_t itemId = 0;    // 0 = 첨부 없음
+    if (itemArg != "-" && !(std::istringstream(itemArg) >> itemId)) {
+        SendError(senderId, MAIL_USAGE);
+        return;
+    }
+
+    const std::string myName = session_manager_->GetName(senderId);
+    if (name == myName) { SendError(senderId, "cannot mail yourself"); return; }
+
+    const uint64_t userId = session_manager_->GetUserId(senderId);
+    try {
+        SendMailResult r = db_->SendMail(userId, name, body, gold, itemId);
+        switch (r.status)
+        {
+        case SendMailResult::Status::NoReceiver: SendError(senderId, "no such user");    return;
+        case SendMailResult::Status::NoGold:     SendError(senderId, "not enough gold"); return;
+        case SendMailResult::Status::NotOwned:   SendError(senderId, "no such item");    return;
+        case SendMailResult::Status::Success:    break;
+        }
+
+        if (itemId != 0) ranking_->Update(userId, r.totalPower);
+        SendError(senderId, "mail sent to " + name);
+
+        // 우편 상태는 DB에만 있어서 샤드 메시지 없이 알림만 보냄 (오프라인이면 /m list로 확인)
+        if (const uint64_t to = session_manager_->FindByName(name); to != 0)
+            SendError(to, "new mail from " + myName + " (/m list)");
+    }
+    catch (const std::exception& e) {
+        std::cerr << "[DB] mail send failed: " << e.what() << "\n";
+        SendError(senderId, "server error");
+    }
+}
+
+void Consumer::HandleMailList(uint64_t senderId)
+{
+    const uint64_t userId = session_manager_->GetUserId(senderId);
+    try {
+        MailList list = db_->ListMails(userId);
+        if (list.personal.empty() && list.global.empty()) { SendError(senderId, "no mail"); return; }
+
+        // 패킷 하나가 256바이트라 우편마다 따로 보냄
+        for (const auto& m : list.personal) {
+            std::string line = "[p" + std::to_string(m.mailId) + "] from " + m.senderName
+                + "  gold " + std::to_string(m.gold);
+            if (m.item)
+                line += "  item id=" + std::to_string(m.item->itemId)
+                    + " +" + std::to_string(m.item->enhanceLevel)
+                    + " power=" + std::to_string(m.item->power);
+            SendError(senderId, line + "\n  " + m.body);
+        }
+        for (const auto& g : list.global) {
+            SendError(senderId, "[g" + std::to_string(g.globalMailId) + "] (all users)  gold "
+                + std::to_string(g.gold) + "  items " + std::to_string(g.itemCount)
+                + "\n  " + g.body);
+        }
+        SendError(senderId, "/m get <p1|g1|all>");
+    }
+    catch (const std::exception& e) {
+        std::cerr << "[DB] mail list failed: " << e.what() << "\n";
+        SendError(senderId, "server error");
+    }
+}
+
+void Consumer::HandleMailGet(uint64_t senderId, std::istringstream& iss)
+{
+    std::string arg;
+    iss >> arg;
+
+    uint64_t id = 0;
+    const bool one = arg.size() > 1 && (arg[0] == 'p' || arg[0] == 'g')
+        && (std::istringstream(arg.substr(1)) >> id);
+    if (arg != "all" && !one) { SendError(senderId, "usage: /m get <p1|g1|all>"); return; }
+
+    const uint64_t userId = session_manager_->GetUserId(senderId);
+    try {
+        ClaimResult r = (arg == "all") ? db_->ClaimAllMails(userId)
+                      : (arg[0] == 'p') ? db_->ClaimMail(userId, id)
+                      :                   db_->ClaimGlobalMail(userId, id);
+
+        if (r.status == ClaimResult::Status::NotFound)       { SendError(senderId, "no such mail");    return; }
+        if (r.status == ClaimResult::Status::AlreadyClaimed) { SendError(senderId, "already claimed"); return; }
+
+        if (r.itemCount > 0) ranking_->Update(userId, r.totalPower);
+        SendError(senderId, "claimed " + std::to_string(r.mailCount) + " mail(s): gold +"
+            + std::to_string(r.gold) + ", items +" + std::to_string(r.itemCount));
+    }
+    catch (const std::exception& e) {
+        std::cerr << "[DB] mail get failed: " << e.what() << "\n";
+        SendError(senderId, "server error");
+    }
 }
 
 void Consumer::HandleRanking(uint64_t senderId, std::istringstream& iss)
