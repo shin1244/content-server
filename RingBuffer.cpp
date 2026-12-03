@@ -21,10 +21,15 @@ int RingBuffer::GetLinearUsedSize()
 	return BUFFER_SIZE - head_;
 }
 
+// One slot stays empty so "full" and "empty" differ (tail_ == head_ means empty).
+// That slot only matters when tail_ would wrap onto head_, i.e. when head_ == 0.
+// Always subtracting 1 here made tail_ stop at BUFFER_SIZE-1; once the buffer was
+// drained there (head_ == tail_ == 4095) this returned 0, PostRecv skipped WSARecv,
+// and the session never received again (~4KB of client input, found by the k6 load test).
 int RingBuffer::GetLinearEmptySize()
 {
 	if (tail_ >= head_)
-		return BUFFER_SIZE - tail_ - 1;
+		return BUFFER_SIZE - tail_ - (head_ == 0 ? 1 : 0);
 	return head_ - tail_ - 1;
 }
 

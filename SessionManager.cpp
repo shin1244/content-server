@@ -83,9 +83,13 @@ bool SessionManager::IsNamed(uint64_t id)
 	return it != byId_.end() && it->second->IsNamed();
 }
 
+// Locked + find: operator[] would insert a nullptr entry for a sid that already
+// disconnected and then crash on ->GetName() (found by the k6 load test)
 std::string SessionManager::GetName(uint64_t sid)
 {
-	return byId_[sid]->GetName();
+	std::shared_lock g(lock_);
+	auto it = byId_.find(sid);
+	return it == byId_.end() ? std::string{} : it->second->GetName();
 }
 
 bool SessionManager::SetName(uint64_t id, std::string name)

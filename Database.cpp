@@ -323,42 +323,33 @@ TradeResult Database::ExecuteTrade(uint64_t userA, const TradeOffer& a,
 
     // 1) Ownership check for every offered item (and lock the rows)
     auto ownsAll = [&](uint64_t owner, const TradeOffer& o) {
-        for (uint64_t itemId : o.items) {
-            pqxx::result r = tx.exec(
-                "SELECT 1 FROM items WHERE item_id = $1 AND owner_id = $2 FOR UPDATE",
-                pqxx::params{ itemId, owner });
-            if (r.empty()) return false;
-        }
-        return true;
-    };
+        if (o.items.empty()) return true;
+        pqxx::result r = tx.exec(
+            "SELECT item_id FROM items WHERE item_id = ANY($1) AND owner_id = $2 FOR UPDATE",
+            pqxx::params{ o.items, owner });
+        return r.size() == o.items.size();
+        };
     if (!ownsAll(userA, a)) return { TradeResult::Status::NotOwned, userA };
     if (!ownsAll(userB, b)) return { TradeResult::Status::NotOwned, userB };
 
     // 2) Take gold from both sides (conditional: fails if short)
-    auto takeGold = [&](uint64_t user, uint64_t amount) {
-        if (amount == 0) return true;
+    auto transferGold = [&](uint64_t user, uint64_t take, uint64_t give) {
+        if (take == 0 && give == 0) return true;
+        // gold >= take 조건으로 잔액 검증과 차감+지급을 동시에 수행
         return tx.exec(
-            "UPDATE users SET gold = gold - $2 WHERE user_id = $1 AND gold >= $2",
-            pqxx::params{ user, amount }).affected_rows() == 1;
-    };
-    if (!takeGold(userA, a.gold)) return { TradeResult::Status::NoGold, userA };
-    if (!takeGold(userB, b.gold)) return { TradeResult::Status::NoGold, userB };
+            "UPDATE users SET gold = gold - $2 + $3 WHERE user_id = $1 AND gold >= $2",
+            pqxx::params{ user, take, give }).affected_rows() == 1;
+        };
 
-    // 3) Give gold
-    auto giveGold = [&](uint64_t user, uint64_t amount) {
-        if (amount == 0) return;
-        tx.exec("UPDATE users SET gold = gold + $2 WHERE user_id = $1",
-            pqxx::params{ user, amount });
-    };
-    giveGold(userB, a.gold);
-    giveGold(userA, b.gold);
+    if (!transferGold(userA, a.gold, b.gold)) return { TradeResult::Status::NoGold, userA };
+    if (!transferGold(userB, b.gold, a.gold)) return { TradeResult::Status::NoGold, userB };
 
     // 4) Move items (ownership already verified + locked above)
     auto moveItems = [&](uint64_t to, const TradeOffer& o) {
-        for (uint64_t itemId : o.items)
-            tx.exec("UPDATE items SET owner_id = $2 WHERE item_id = $1",
-                pqxx::params{ itemId, to });
-    };
+        if (o.items.empty()) return;
+        tx.exec("UPDATE items SET owner_id = $2 WHERE item_id = ANY($1)",
+            pqxx::params{ o.items, to });
+        };
     moveItems(userB, a);
     moveItems(userA, b);
 

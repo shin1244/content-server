@@ -426,6 +426,7 @@ void Consumer::HandleEnhance(uint64_t senderId, std::istringstream& iss)
 //
 // /t <name>     : 거래 요청. 나를 초대한 상대에게 치면 수락
 // /t item <id>  : (거래 중) 아이템 올리기
+// /t item all   : (거래 중) 가진 아이템 전부 올리기
 // /t gold <n>   : (거래 중) 골드 제시 (덮어쓰기)
 // /t reset      : (거래 중) 내 제시 비우기
 // /t ok         : (거래 중) 확정. 둘 다 ok면 실행
@@ -434,7 +435,7 @@ void Consumer::HandleEnhance(uint64_t senderId, std::istringstream& iss)
 // 내 상태(trades_[나])만 직접 바꾸고, 상대 상태는 ShardMsg로 상대 샤드에 맡긴다.
 // 거래방(양쪽 제시)은 sid가 작은 쪽(home) 샤드에만 있다.
 
-static const char* TRADE_ROOM_USAGE = "/t item <id> | /t gold <n> | /t reset | /t ok | /x";
+static const char* TRADE_ROOM_USAGE = "/t item <id|all> | /t gold <n> | /t reset | /t ok | /x";
 
 void Consumer::HandleTrade(uint64_t senderId, std::istringstream& iss)
 {
@@ -742,14 +743,27 @@ void Consumer::ApplyTradeOp(uint64_t homeSid, uint64_t actorSid, std::istringstr
     // 여기 검사는 빠른 피드백용. 최종 보장은 Database::ExecuteTrade 트랜잭션
     try {
         if (sub == "item") {
-            uint64_t itemId = 0;
-            if (!(iss >> itemId)) { SendError(actorSid, "usage: /t item <id>"); return; }
-            if (!db_->GetItem(userId, itemId)) { SendError(actorSid, "no such item"); return; }
-            if (std::find(offer.items.begin(), offer.items.end(), itemId) != offer.items.end()) {
-                SendError(actorSid, "already added");
-                return;
+            std::string arg;
+            iss >> arg;
+
+            if (arg == "all") {
+                // 가진 아이템 전부: 기존 목록을 통째로 교체 (중복 걱정 없음)
+                std::vector<uint64_t> ids;
+                for (const auto& it : db_->GetItems(userId)) ids.push_back(it.itemId);
+                if (ids.empty()) { SendError(actorSid, "no items"); return; }
+                offer.items = std::move(ids);
             }
-            offer.items.push_back(itemId);
+            else {
+                uint64_t itemId = 0;
+                std::istringstream num(arg);
+                if (!(num >> itemId)) { SendError(actorSid, "usage: /t item <id|all>"); return; }
+                if (!db_->GetItem(userId, itemId)) { SendError(actorSid, "no such item"); return; }
+                if (std::find(offer.items.begin(), offer.items.end(), itemId) != offer.items.end()) {
+                    SendError(actorSid, "already added");
+                    return;
+                }
+                offer.items.push_back(itemId);
+            }
         }
         else if (sub == "gold") {
             uint64_t gold = 0;
@@ -787,12 +801,18 @@ void Consumer::ApplyTradeOp(uint64_t homeSid, uint64_t actorSid, std::istringstr
 }
 
 // 현재 거래방을 양쪽에 보여줌
+// 패킷 하나(256바이트)에 들어가도록 아이템은 개수 + 앞 MAX_SHOW개만 표시
 void Consumer::ShowTradeRoom(uint64_t homeSid, const TradeState& room)
 {
+    constexpr size_t MAX_SHOW = 5;
+
     auto line = [](const std::string& name, const TradeOffer& o) {
-        std::string s = name + (o.ok ? " [OK]" : "") + "\n  gold: " + std::to_string(o.gold) + "\n  items:";
+        std::string s = name + (o.ok ? " [OK]" : "") + "\n  gold: " + std::to_string(o.gold)
+            + "\n  items(" + std::to_string(o.items.size()) + "):";
         if (o.items.empty()) s += " -";
-        for (uint64_t id : o.items) s += " " + std::to_string(id);
+        for (size_t i = 0; i < o.items.size() && i < MAX_SHOW; ++i)
+            s += " " + std::to_string(o.items[i]);
+        if (o.items.size() > MAX_SHOW) s += " ...";
         return s + "\n";
     };
 
@@ -844,6 +864,9 @@ void Consumer::ExecuteTrade(uint64_t homeSid, TradeState& room)
     // room은 trades_[homeSid]의 참조라 erase 후엔 못 씀. 필요한 값은 위에서 꺼내둠
     const std::string done = "trade complete!";
     EndTrade(homeSid, done);
-    SendError(guestSid, done);                          // guest가 그새 /x 했어도 결과는 알 수 있게 직접 전송
+    // 순서 중요: TradeDone을 guest 샤드 큐에 먼저 넣고 나서 guest에게 알림.
+    // 반대로 하면 알림을 받은 guest의 다음 명령이 TradeDone보다 먼저 처리돼
+    // 아직 Trading 상태로 해석됨 (부하 테스트에서 발견)
     PostTrade(MsgType::TradeDone, guestSid, homeSid);   // guest 샤드의 상태 정리
+    SendError(guestSid, done);                          // guest가 그새 /x 했어도 결과는 알 수 있게 직접 전송
 }
